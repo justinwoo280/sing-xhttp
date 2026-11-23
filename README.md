@@ -220,7 +220,7 @@ chunks in headers / cookies, matching Xray's `uplinkDataPlacement`:
 }
 ```
 
-### stream-down (separate download path)
+### Independent download settings
 
 ```jsonc
 "transport": {
@@ -229,16 +229,26 @@ chunks in headers / cookies, matching Xray's `uplinkDataPlacement`:
   "path": "/xhttp",
   "download_settings": {
     "host": "download.example.com",
-    "path": "/dl"
+    "path": "/dl",
+    "headers": {},
+    "session_placement": "header",
+    "session_key": "X-Download-Session",
+    "xmux": { "h_keep_alive_period": -1 }
   }
 }
 ```
 
-`DownloadSettings` changes the download request's Host, path and query while
-keeping the configured network destination. Use `NewClientWithDownload` for a
-separate dialer, destination and TLS configuration. The HTTP Host never replaces
-that destination or its port. Upload and download still share the other wire
-options (headers, metadata placement, padding and XMUX configuration).
+`Options.DownloadSettings` (`download_settings` in the library; `download` in
+the sing-box fork) applies to the GET in packet-up, stream-up, or stream-down.
+It can override the GET's Host, path/query, headers, padding, session placement
+and XMUX. The GET carries the same session ID generated for the upload, even
+when its placement differs. Omitted values inherit, while an empty headers or
+XMUX object replaces the inherited one.
+
+Use `NewClientWithDownload` to set a separate dialer, destination and TLS
+configuration. The HTTP Host never replaces the dial address or port. An
+independent endpoint or an explicit download XMUX block gets its own pool.
+Otherwise the GET shares the upload pool. Stream-one has no separate GET.
 
 `Client.Close` releases pooled HTTP/1 uploads, including in-flight I/O, and is
 terminal. `Client.Reset` discards pooled connections for a network change and

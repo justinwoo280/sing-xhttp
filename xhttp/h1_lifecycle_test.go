@@ -34,7 +34,7 @@ func TestHTTP1PendingUploadStops(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			request, err := client.newRequest(ctx, http.MethodPost, "session", "0", strings.NewReader("payload"))
+			request, err := client.up.newRequest(ctx, http.MethodPost, "session", "0", strings.NewReader("payload"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func TestHTTP1PoolResetAndClose(t *testing.T) {
 	defer client.Close()
 	send := func() {
 		t.Helper()
-		request, err := client.newRequest(ctx, http.MethodPost, "session", "0", strings.NewReader("payload"))
+		request, err := client.up.newRequest(ctx, http.MethodPost, "session", "0", strings.NewReader("payload"))
 		if err != nil {
 			t.Fatal(err)
 		}

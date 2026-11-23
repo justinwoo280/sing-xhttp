@@ -188,7 +188,7 @@ func TestChromeLikeH2InitialFrames(t *testing.T) {
 // TestChromeLikeH2PingAndIdle pins the PING / idle-connection knobs.
 //
 // ReadIdleTimeout is passed straight through: 30s by default (see the keepAlive
-// comment in NewClientWithDownload — a deliberate departure from Chrome, which
+// comment in newTransportSet — a deliberate departure from Chrome, which
 // pings lazily before a write instead of on a timer), 0 when the user disables
 // it via h_keep_alive_period: -1.
 //
@@ -211,21 +211,19 @@ func TestChromeLikeH2PingAndIdle(t *testing.T) {
 
 func TestChromeH2RequestPriorityHeader(t *testing.T) {
 	baseURL := url.URL{Scheme: "https", Host: "example.com", Path: "/xhttp"}
-	newTestClient := func(headers http.Header) *Client {
-		options := Options{Path: "/xhttp"}
-		return &Client{
-			headers: headers,
-			codec:   newCodec(options),
+	newTestRequest := func(version string, headers http.Header) (*http.Request, error) {
+		ts := &transportSet{
+			httpVersion: version,
+			requestURL:  baseURL,
+			host:        "example.com",
+			headers:     headers,
+			codec:       newCodec(Options{Path: "/xhttp"}),
 		}
+		return ts.newRequest(context.Background(), http.MethodGet, "session", "", nil)
 	}
 
 	t.Run("default", func(t *testing.T) {
-		client := newTestClient(nil)
-		req, err := client.newRequestWithTransport(context.Background(), http.MethodGet, &transportSet{
-			httpVersion: "2",
-			requestURL:  baseURL,
-			host:        "example.com",
-		}, "session", "", nil)
+		req, err := newTestRequest("2", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,12 +233,7 @@ func TestChromeH2RequestPriorityHeader(t *testing.T) {
 	})
 
 	t.Run("user value", func(t *testing.T) {
-		client := newTestClient(http.Header{"priority": {"u=1"}})
-		req, err := client.newRequestWithTransport(context.Background(), http.MethodGet, &transportSet{
-			httpVersion: "2",
-			requestURL:  baseURL,
-			host:        "example.com",
-		}, "session", "", nil)
+		req, err := newTestRequest("2", http.Header{"priority": {"u=1"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -257,12 +250,7 @@ func TestChromeH2RequestPriorityHeader(t *testing.T) {
 
 	for _, version := range []string{"1.1", "3"} {
 		t.Run("HTTP "+version, func(t *testing.T) {
-			client := newTestClient(nil)
-			req, err := client.newRequestWithTransport(context.Background(), http.MethodGet, &transportSet{
-				httpVersion: version,
-				requestURL:  baseURL,
-				host:        "example.com",
-			}, "session", "", nil)
+			req, err := newTestRequest(version, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -19,8 +19,8 @@ func (f streamRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func streamTestClient(mode string, framed bool, transport http.RoundTripper) (*Client, *xmuxClient) {
 	options := Options{Mode: mode, Path: "/xhttp", GRPCFraming: framed}
-	ts := &transportSet{requestURL: url.URL{Scheme: "https", Host: "localhost", Path: "/xhttp"}, httpVersion: "2"}
-	c := &Client{up: ts, down: ts, method: http.MethodPost, opts: options, codec: newCodec(options)}
+	ts := &transportSet{requestURL: url.URL{Scheme: "https", Host: "localhost", Path: "/xhttp"}, httpVersion: "2", codec: newCodec(options)}
+	c := &Client{up: ts, down: ts, method: http.MethodPost, opts: options}
 	xc := &xmuxClient{conn: &xmuxConn{transport: transport}}
 	xc.openUsage.Store(1)
 	return c, xc

@@ -29,34 +29,30 @@ import (
 var _ ClientTransport = (*Client)(nil)
 
 // transportSet bundles everything needed to reach one endpoint: its dialer,
-// destination, TLS, request URL, xmux pool and (for HTTP/1.1) the raw-socket
-// upload pool. The client holds one for uploads (up) and one for downloads
-// (down). When no separate download transport is configured, down == up.
+// destination, request URL, headers, codec, xmux pool and (for HTTP/1.1) the
+// raw-socket upload pool. When no download settings are configured, down == up.
 type transportSet struct {
-	dialer      N.Dialer
 	serverAddr  M.Socksaddr
-	tlsConfig   aTLS.Config
 	httpVersion string // "1.1", "2", "3"
-	isReality   bool
 	xmux        *xmuxManager
 	requestURL  url.URL
 	host        string
+	headers     http.Header
+	codec       *codec
 
 	// H1.1 raw socket upload pool (nil when using H2/H3)
 	h1Pool *h1ConnPool
 }
 
 type Client struct {
-	ctx     context.Context
-	up      *transportSet
-	down    *transportSet
-	method  string
-	headers http.Header
-	opts    Options
-	closed  atomic.Bool
+	ctx    context.Context
+	up     *transportSet
+	down   *transportSet
+	method string
+	opts   Options
+	closed atomic.Bool
 
 	// derived defaults
-	codec           *codec
 	maxEachPost     Range
 	minPostInterval Range
 	maxBufferedPost int
@@ -66,39 +62,15 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	return NewClientWithDownload(ctx, dialer, serverAddr, options, tlsConfig, nil, M.Socksaddr{}, nil)
 }
 
-// NewClientWithDownload is like NewClient but allows a fully separate download
-// transport for stream-down mode. When downloadDialer is nil it behaves
-// exactly like NewClient (download shares the upload transport, including its
-// xmux pool). When provided, the download GET uses its own dialer, destination,
-// TLS, xmux pool and request URL (built from options.DownloadSettings host/path
-// when set, otherwise derived from downloadAddr).
+// NewClientWithDownload is like NewClient but allows an independent download
+// endpoint. A non-nil downloadDialer makes the GET use downloadAddr and
+// downloadTLS (nil means plain HTTP) with its own pool. When downloadDialer is
+// nil, the GET shares the uplink endpoint and pool unless DownloadSettings
+// specifies its own XMUX; wire settings can be overridden in either case.
 func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options Options, tlsConfig aTLS.Config, downloadDialer N.Dialer, downloadAddr M.Socksaddr, downloadTLS aTLS.Config) (*Client, error) {
 	if err := options.Validate(); err != nil {
 		return nil, err
 	}
-	// Compute the H2 PING interval from xmux config.
-	//
-	// Chromium never pings on a timer: its only liveness check is a lazy
-	// "preface PING" emitted just before a HEADERS/DATA write when the
-	// connection has been read-idle for >10s
-	// (SpdySession::MaybeSendPrefacePing). Go's http2.Transport cannot express
-	// that — ReadIdleTimeout is strictly timer-driven — so matching Chrome here
-	// would mean sending no PING at all.
-	//
-	// We deliberately keep a 30s default instead. With no PING, a silently-dead
-	// connection is only noticed when the next POST's RoundTrip fails, so an
-	// upload-idle/download-active session can hang until the OS TCP timeout.
-	// That availability risk outweighs one more fingerprint bit, especially
-	// while the SETTINGS order and pseudo-header order remain unaligned anyway
-	// (see newChromeLikeH2Transport). Set h_keep_alive_period to -1 to disable.
-	var keepAlive time.Duration = 30 * time.Second
-	if options.Xmux != nil && options.Xmux.HKeepAlivePeriod != 0 {
-		keepAlive = time.Duration(options.Xmux.HKeepAlivePeriod) * time.Second
-		if keepAlive < 0 {
-			keepAlive = 0 // explicitly disable
-		}
-	}
-
 	isReality := isRealityConfig(tlsConfig)
 
 	if err := validateHTTP3TLS(tlsConfig); err != nil {
@@ -108,18 +80,23 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 	// Decide HTTP version.
 	httpVersion := decideHTTPVersion(tlsConfig, isReality)
 
-	// Resolve mode: auto/empty → packet-up (or stream-one if REALITY).
+	// Resolve mode: auto/empty → packet-up, or stream-one with REALITY and
+	// stream-up with REALITY plus a separate GET.
+	hasDownload := downloadDialer != nil || options.DownloadSettings != nil
 	mode := options.Mode
 	if mode == "" || mode == ModeAuto {
 		mode = ModePacketUp
 		if isReality {
 			mode = ModeStreamOne
-			if options.DownloadSettings != nil {
+			if hasDownload {
 				mode = ModeStreamUp
 			}
 		}
 	}
 	options.Mode = mode
+	if hasDownload && mode == ModeStreamOne {
+		return nil, E.New("xhttp: stream-one does not support separate download settings")
+	}
 	if options.GRPCFraming && mode != ModeStreamUp && mode != ModeStreamOne {
 		return nil, E.New("xhttp: grpc_framing requires stream-up or stream-one on the client")
 	}
@@ -133,137 +110,121 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 	if options.Method == "" {
 		options.Method = http.MethodPost
 	}
-	if !strings.HasPrefix(options.Path, "/") {
-		options.Path = "/" + options.Path
+	if options.Method == http.MethodGet && mode == ModeStreamUp {
+		return nil, E.New("xhttp: stream-up uplink must not use GET")
+	}
+	if (mode == ModeStreamUp || mode == ModeStreamOne) &&
+		(options.UplinkDataPlacement == PlacementHeader || options.UplinkDataPlacement == PlacementCookie) {
+		return nil, E.New("xhttp: streaming uplink requires body placement")
 	}
 
-	// Split path and query so that ?key=val in the configured path
-	// is preserved in the actual request URL.
-	var rawQuery string
-	if i := strings.IndexByte(options.Path, '?'); i >= 0 {
-		rawQuery = options.Path[i+1:]
-		options.Path = options.Path[:i]
-	}
-
+	// Split the path and query before normalizing the base URL and codec path.
+	path, rawQuery, _ := strings.Cut(options.Path, "?")
+	options.Path = normalizePath(path)
 	requestURL := buildRequestURL(serverAddr, tlsConfig, options.Path, rawQuery)
+	host := requestHost(options.Host, serverAddr, tlsConfig)
+	up := newTransportSet(dialer, serverAddr, tlsConfig, httpVersion, requestURL, host, options)
 
-	host := options.Host
-	if host == "" && tlsConfig != nil {
-		host = tlsConfig.ServerName()
-	}
-	if host == "" {
-		host = serverAddr.AddrString()
-	}
-
-	up := newTransportSet(dialer, serverAddr, tlsConfig, isReality, httpVersion, keepAlive, options.Xmux, requestURL, host)
-
-	// down defaults to up (shared transport + shared xmux).
 	down := up
-
-	// A fully separate download transport was requested.
-	if downloadDialer != nil {
-		dlReality := isRealityConfig(downloadTLS)
-		if err := validateHTTP3TLS(downloadTLS); err != nil {
-			return nil, E.Cause(err, "download transport")
+	if hasDownload {
+		var err error
+		down, err = buildDownloadTransport(up, dialer, tlsConfig, options, downloadDialer, downloadAddr, downloadTLS)
+		if err != nil {
+			return nil, E.Cause(err, "xhttp download")
 		}
-		dlHTTPVersion := decideHTTPVersion(downloadTLS, dlReality)
-
-		// Build the download request URL. Prefer DownloadSettings host/path,
-		// otherwise derive from the download destination.
-		dlPath := options.Path
-		dlRawQuery := rawQuery
-		if dl := options.DownloadSettings; dl != nil && dl.Path != "" {
-			dlPath = dl.Path
-			if !strings.HasPrefix(dlPath, "/") {
-				dlPath = "/" + dlPath
-			}
-			dlRawQuery = ""
-			if i := strings.IndexByte(dlPath, '?'); i >= 0 {
-				dlRawQuery = dlPath[i+1:]
-				dlPath = dlPath[:i]
-			}
-		}
-		dlURL := buildRequestURL(downloadAddr, downloadTLS, dlPath, dlRawQuery)
-		if dl := options.DownloadSettings; dl != nil && dl.Host != "" {
-			dlURL.Host = dl.Host
-		}
-
-		dlHost := ""
-		if dl := options.DownloadSettings; dl != nil {
-			dlHost = dl.Host
-		}
-		if dlHost == "" && downloadTLS != nil {
-			dlHost = downloadTLS.ServerName()
-		}
-		if dlHost == "" {
-			dlHost = downloadAddr.AddrString()
-		}
-
-		down = newTransportSet(downloadDialer, downloadAddr, downloadTLS, dlReality, dlHTTPVersion, keepAlive, options.Xmux, dlURL, dlHost)
-	} else if options.DownloadSettings != nil {
-		// Shared transport, but a distinct download URL (different path/host).
-		// The dialer/TLS/xmux are shared with the upload transport; the GET
-		// simply targets a different path/host on the same connection pool.
-		dlURL := requestURL
-		if dl := options.DownloadSettings; dl != nil {
-			if dl.Host != "" {
-				dlURL.Host = dl.Host
-			}
-			if dl.Path != "" {
-				dlPath, dlQuery, _ := strings.Cut(dl.Path, "?")
-				dlURL.Path = normalizePath(dlPath)
-				dlURL.RawQuery = dlQuery
-			}
-		}
-		// Copy the upload transport set but override the request URL so the
-		// GET goes to the download path while sharing the same xmux pool.
-		downCopy := *up
-		downCopy.requestURL = dlURL
-		if dl := options.DownloadSettings; dl != nil && dl.Host != "" {
-			downCopy.host = dl.Host
-		}
-		down = &downCopy
 	}
 
-	c := &Client{
+	return &Client{
 		ctx:             ctx,
 		up:              up,
 		down:            down,
 		method:          options.Method,
-		headers:         options.Headers.Build(),
 		opts:            options,
-		codec:           newCodec(options),
 		maxEachPost:     options.ScMaxEachPostBytes.orModeDefault(md.maxEachPostBytes),
 		minPostInterval: options.ScMinPostsIntervalMs.orModeDefault(md.minPostsIntervalMs),
 		maxBufferedPost: int(options.ScMaxBufferedPosts),
-	}
+	}, nil
+}
 
-	return c, nil
+func buildDownloadTransport(up *transportSet, dialer N.Dialer, tlsConfig aTLS.Config, options Options, downloadDialer N.Dialer, downloadAddr M.Socksaddr, downloadTLS aTLS.Config) (*transportSet, error) {
+	separate := downloadDialer != nil
+	version, host := up.httpVersion, up.host
+	if separate {
+		if !downloadAddr.IsValid() || downloadAddr.Port == 0 {
+			return nil, E.New("invalid download server address or port")
+		}
+		if err := validateHTTP3TLS(downloadTLS); err != nil {
+			return nil, err
+		}
+		version = decideHTTPVersion(downloadTLS, isRealityConfig(downloadTLS))
+		host = requestHost("", downloadAddr, downloadTLS)
+	} else {
+		downloadDialer, downloadAddr, downloadTLS = dialer, up.serverAddr, tlsConfig
+	}
+	path, query := up.requestURL.Path, up.requestURL.RawQuery
+	download := options.DownloadSettings
+	if download != nil && download.Path != "" {
+		path, query, _ = strings.Cut(download.Path, "?")
+	}
+	requestURL := buildRequestURL(downloadAddr, downloadTLS, path, query)
+	if download != nil && download.Host != "" {
+		host = download.Host
+		requestURL.Host = download.Host
+	}
+	requestOptions := download.requestOptions(options, requestURL.Path)
+	if err := requestOptions.Validate(); err != nil {
+		return nil, err
+	}
+	if separate || download != nil && download.Xmux != nil {
+		return newTransportSet(downloadDialer, downloadAddr, downloadTLS, version, requestURL, host, requestOptions), nil
+	}
+	// Share connections, not the request headers or wire format.
+	down := *up
+	down.requestURL = requestURL
+	down.host = host
+	down.headers = requestOptions.Headers.Build()
+	down.codec = newCodec(requestOptions)
+	return &down, nil
+}
+
+func requestHost(explicit string, addr M.Socksaddr, tlsConfig aTLS.Config) string {
+	if explicit != "" {
+		return explicit
+	}
+	if tlsConfig != nil && tlsConfig.ServerName() != "" {
+		return tlsConfig.ServerName()
+	}
+	return addr.AddrString()
 }
 
 // newTransportSet builds a transportSet: an xmux pool over the given endpoint
 // plus (for HTTP/1.1) a raw-socket upload pool. When xmuxOpts is nil an empty
 // config is used.
-func newTransportSet(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig aTLS.Config, isReality bool, httpVersion string, keepAlive time.Duration, xmuxOpts *XmuxConfig, requestURL url.URL, host string) *transportSet {
-	newTransport := buildTransportFactory(dialer, serverAddr, tlsConfig, keepAlive, httpVersion)
-
+func newTransportSet(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig aTLS.Config, httpVersion string, requestURL url.URL, host string, options Options) *transportSet {
 	var xmuxCfg XmuxConfig
-	if xmuxOpts != nil {
-		xmuxCfg = *xmuxOpts
+	if options.Xmux != nil {
+		xmuxCfg = *options.Xmux
 	}
+	// Chrome pings lazily, which http2.Transport cannot express. Keep a
+	// 30s default for dead-connection detection, with a negative value
+	// available to turn off timer-driven PINGs on each direction's pool.
+	keepAlive := time.Duration(xmuxCfg.HKeepAlivePeriod) * time.Second
+	if keepAlive == 0 {
+		keepAlive = 30 * time.Second
+	}
+	newTransport := buildTransportFactory(dialer, serverAddr, tlsConfig, max(keepAlive, 0), httpVersion)
 	mgr := newXmuxManager(xmuxCfg, func() *xmuxConn {
 		return &xmuxConn{transport: newTransport()}
 	})
 
 	ts := &transportSet{
-		dialer:      dialer,
 		serverAddr:  serverAddr,
-		tlsConfig:   tlsConfig,
 		httpVersion: httpVersion,
-		isReality:   isReality,
 		xmux:        mgr,
 		requestURL:  requestURL,
 		host:        host,
+		headers:     options.Headers.Build(),
+		codec:       newCodec(options),
 	}
 
 	// For HTTP/1.1, set up a raw-socket upload pool matching Xray's approach.
@@ -538,8 +499,7 @@ func newChromeLikeH2Transport(dialTLS h2DialFunc, keepAlivePeriod time.Duration)
 	// "unlimited" here: x/net/http2 substitutes its own 10 MiB default.
 	transport.MaxHeaderListSize = 256 * 1024
 	// Periodic PING interval. Chrome pings lazily rather than on a timer, but we
-	// keep a 30s default for dead-connection detection; see the keepAlive
-	// comment in NewClientWithDownload.
+	// keep a 30s default for dead-connection detection.
 	transport.ReadIdleTimeout = keepAlivePeriod
 	// Chrome keeps idle H2 sessions indefinitely for reuse — SpdySession has no
 	// idle timer at all; idle sessions are only closed under socket-pool
@@ -563,7 +523,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 
 	sessionID := ""
 	if mode != ModeStreamOne {
-		sessionID = c.codec.generateSessionID()
+		sessionID = c.up.codec.generateSessionID()
 	}
 
 	// Pick the upload connection.
@@ -605,22 +565,9 @@ func (c *Client) releaseUsage(xc, xc2 *xmuxClient) {
 	}
 }
 
-func (c *Client) cloneHeaders() http.Header {
-	if c.headers == nil {
-		return make(http.Header)
-	}
-	return c.headers.Clone()
-}
-
-// newRequest builds a fresh *http.Request with padding/host applied. The URL
-// path embeds sessionID (and seq if non-empty). Uses the upload transport.
-func (c *Client) newRequest(ctx context.Context, method, sessionID, seqStr string, body io.Reader) (*http.Request, error) {
-	return c.newRequestWithTransport(ctx, method, c.up, sessionID, seqStr, body)
-}
-
 func (c *Client) newStreamRequest(ctx context.Context, sessionID string, body io.Reader) (*http.Request, error) {
 	if !c.opts.GRPCFraming {
-		req, err := c.newRequest(ctx, c.method, sessionID, "", body)
+		req, err := c.up.newRequest(ctx, c.method, sessionID, "", body)
 		if err == nil && !c.opts.NoGRPCHeader {
 			req.Header.Set("Content-Type", "application/grpc")
 		}
@@ -628,11 +575,11 @@ func (c *Client) newStreamRequest(ctx context.Context, sessionID string, body io
 	}
 	// A fixed RPC method keeps routing independent of the per-session ID.
 	// The separate download GET continues to use the normal XHTTP placement.
-	req, err := c.newRequest(ctx, http.MethodPost, "", "", body)
+	req, err := c.up.newRequest(ctx, http.MethodPost, "", "", body)
 	if err != nil {
 		return nil, err
 	}
-	req.URL.Path = grpcPath(c.codec.basePath)
+	req.URL.Path = grpcPath(c.up.codec.basePath)
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("TE", "trailers")
 	req.Header.Set("Accept-Encoding", "identity")
@@ -643,21 +590,22 @@ func (c *Client) newStreamRequest(ctx context.Context, sessionID string, body io
 	return req, nil
 }
 
-// newRequestWithTransport is like newRequest but uses the given transport set's
-// base URL and host.
-func (c *Client) newRequestWithTransport(ctx context.Context, method string, ts *transportSet, sessionID, seqStr string, body io.Reader) (*http.Request, error) {
+// newRequest uses this direction's URL, headers, padding and metadata format.
+func (ts *transportSet) newRequest(ctx context.Context, method, sessionID, seqStr string, body io.Reader) (*http.Request, error) {
 	u := ts.requestURL
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
 	req.Host = ts.host
-	req.Header = c.cloneHeaders()
+	if ts.headers != nil {
+		req.Header = ts.headers.Clone()
+	}
 	if ts.httpVersion == "2" && !headerExists(req.Header, "Priority") {
 		req.Header.Set("Priority", "i")
 	}
-	c.codec.applyMetaToRequest(req, sessionID, seqStr)
-	c.codec.applyPaddingToRequest(req)
+	ts.codec.applyMetaToRequest(req, sessionID, seqStr)
+	ts.codec.applyPaddingToRequest(req)
 	return req, nil
 }
 
@@ -674,7 +622,7 @@ func headerExists(header http.Header, name string) bool {
 // download transport set. The returned ReadCloser is the response body and
 // lives for the session.
 func (c *Client) openDownload(ctx context.Context, sessionID string, xc2 *xmuxClient) (io.ReadCloser, net.Addr, net.Addr, error) {
-	req, err := c.newRequestWithTransport(ctx, http.MethodGet, c.down, sessionID, "", nil)
+	req, err := c.down.newRequest(ctx, http.MethodGet, sessionID, "", nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -803,9 +751,8 @@ func (c *Client) dialStreamUp(ctx context.Context, sessionID string, xc, xc2 *xm
 
 // dialStreamOne opens a single bidirectional HTTP request: the request body
 // is the uplink and the response body is the downlink. No session ID is used
-// (the server treats requests without a session ID as stream-one). stream-one
-// is fully symmetric so it always rides the upload transport; xc2 is only used
-// for openUsage bookkeeping when a separate download pool exists.
+// (the server treats requests without a session ID as stream-one). Stream-one
+// always rides the upload transport.
 func (c *Client) dialStreamOne(ctx context.Context, sessionID string, xc, xc2 *xmuxClient) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
@@ -1039,14 +986,14 @@ func (c *Client) sendOnePost(ctx context.Context, sessionID, seqStr string, payl
 			xc.conn.closeIdle()
 		}
 	}()
-	req, err := c.newRequest(ctx, c.method, sessionID, seqStr, nil)
+	req, err := c.up.newRequest(ctx, c.method, sessionID, seqStr, nil)
 	if err != nil {
 		return err
 	}
 
 	// Encode payload: header/cookie placement encodes into headers/cookies and
 	// leaves the body empty; body/auto placement sends it in the request body.
-	if c.codec.encodeUplinkPayload(req, payload) {
+	if c.up.codec.encodeUplinkPayload(req, payload) {
 		if req.Body == nil {
 			req.Body = http.NoBody
 		}
