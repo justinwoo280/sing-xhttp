@@ -202,8 +202,9 @@ func TestStreamOneClosesWriterBeforeHandlerReturn(t *testing.T) {
 	}
 }
 
-// stream-down with a distinct download path (shared dialer/TLS) must still echo.
-func TestStreamDownSeparatePath(t *testing.T) {
+// A download setting equal to the upload path remains a valid shared route.
+// Truly distinct routes are covered by TestSeparateDownloadRoutes in xhttp.
+func TestStreamDownSharedDownloadSettings(t *testing.T) {
 	runEchoWithOpts(t, xhttp.ModeStreamDown, true, func(o *xhttp.Options) {
 		o.DownloadSettings = &xhttp.DownloadConfig{Path: "/xhttp"}
 	})

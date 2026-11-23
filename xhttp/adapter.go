@@ -29,6 +29,13 @@ type ClientTransport interface {
 	Close() error
 }
 
+// RealityConfig is an optional capability of the supplied TLS configuration.
+// REALITY selects stream-one in auto mode. An unsupported STDConfig alone does
+// not identify REALITY: ordinary uTLS and platform TLS engines also reject it.
+type RealityConfig interface {
+	IsReality() bool
+}
+
 // ServerHandler is what the embedding application supplies to receive
 // incoming TCP-style streams. The signature matches sing's
 // N.TCPConnectionHandlerEx so a sing-box V2RayServerTransportHandler

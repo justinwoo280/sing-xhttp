@@ -98,13 +98,7 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 		}
 	}
 
-	// Detect REALITY: REALITY configs return an error from Config().
-	isReality := false
-	if tlsConfig != nil {
-		if _, err := tlsConfig.STDConfig(); err != nil {
-			isReality = true
-		}
-	}
+	isReality := isRealityConfig(tlsConfig)
 
 	if err := validateHTTP3TLS(tlsConfig); err != nil {
 		return nil, err
@@ -167,12 +161,7 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 
 	// A fully separate download transport was requested.
 	if downloadDialer != nil {
-		dlReality := false
-		if downloadTLS != nil {
-			if _, err := downloadTLS.STDConfig(); err != nil {
-				dlReality = true
-			}
-		}
+		dlReality := isRealityConfig(downloadTLS)
 		if err := validateHTTP3TLS(downloadTLS); err != nil {
 			return nil, E.Cause(err, "download transport")
 		}
@@ -220,11 +209,9 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 				dlURL.Host = dl.Host
 			}
 			if dl.Path != "" {
-				dlPath := dl.Path
-				if !strings.HasPrefix(dlPath, "/") {
-					dlPath = "/" + dlPath
-				}
-				dlURL.Path = dlPath
+				dlPath, dlQuery, _ := strings.Cut(dl.Path, "?")
+				dlURL.Path = normalizePath(dlPath)
+				dlURL.RawQuery = dlQuery
 			}
 		}
 		// Copy the upload transport set but override the request URL so the
@@ -257,7 +244,7 @@ func NewClientWithDownload(ctx context.Context, dialer N.Dialer, serverAddr M.So
 // plus (for HTTP/1.1) a raw-socket upload pool. When xmuxOpts is nil an empty
 // config is used.
 func newTransportSet(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig aTLS.Config, isReality bool, httpVersion string, keepAlive time.Duration, xmuxOpts *XmuxConfig, requestURL url.URL, host string) *transportSet {
-	newTransport := buildTransportFactory(dialer, tlsConfig, keepAlive, httpVersion)
+	newTransport := buildTransportFactory(dialer, serverAddr, tlsConfig, keepAlive, httpVersion)
 
 	var xmuxCfg XmuxConfig
 	if xmuxOpts != nil {
@@ -282,11 +269,26 @@ func newTransportSet(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig aTLS.Con
 	// This avoids Go's net/http chunked+keepalive bugs with custom dialers.
 	if httpVersion == "1.1" {
 		ts.h1Pool = newH1ConnPool(func(ctx context.Context) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", serverAddr)
+			return dialHTTP1Conn(ctx, dialer, N.NetworkTCP, serverAddr, tlsConfig)
 		})
 	}
 
 	return ts
+}
+
+// Both the raw upload pool and http.Transport's DialTLSContext need an
+// authenticated TLS connection before they can write HTTP/1.1 bytes.
+func dialHTTP1Conn(ctx context.Context, dialer N.Dialer, network string, serverAddr M.Socksaddr, tlsConfig aTLS.Config) (net.Conn, error) {
+	conn, err := dialer.DialContext(ctx, network, serverAddr)
+	if err != nil || tlsConfig == nil {
+		return conn, err
+	}
+	tlsConn, err := aTLS.ClientHandshake(ctx, conn, tlsConfig)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }
 
 // buildRequestURL constructs the base request URL for an endpoint.
@@ -298,9 +300,14 @@ func buildRequestURL(serverAddr M.Socksaddr, tlsConfig aTLS.Config, path, rawQue
 		requestURL.Scheme = "https"
 	}
 	requestURL.Host = serverAddr.String()
-	requestURL.Path = path
+	requestURL.Path = normalizePath(path)
 	requestURL.RawQuery = rawQuery
 	return requestURL
+}
+
+func isRealityConfig(config aTLS.Config) bool {
+	reality, ok := config.(RealityConfig)
+	return ok && reality.IsReality()
 }
 
 // decideHTTPVersion determines the HTTP version from the TLS config.
@@ -361,12 +368,12 @@ func (c *Client) Close() error {
 }
 
 // buildTransportFactory returns a function that creates a fresh
-// http.RoundTripper per pooled xmuxConn. Plaintext gets a stock
-// http.Transport; TLS gets an http2.Transport; HTTP/3 gets an http3.Transport.
-func buildTransportFactory(dialer N.Dialer, tlsConfig aTLS.Config, keepAlivePeriod time.Duration, httpVersion string) func() http.RoundTripper {
+// http.RoundTripper per pooled xmuxConn. HTTP/1.1 (plaintext or TLS) uses an
+// http.Transport; HTTP/2 uses an http2.Transport; HTTP/3 uses an http3.Transport.
+func buildTransportFactory(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig aTLS.Config, keepAlivePeriod time.Duration, httpVersion string) func() http.RoundTripper {
 	if httpVersion == "1.1" {
-		httpDialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
+		httpDialContext := func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialHTTP1Conn(ctx, dialer, network, serverAddr, tlsConfig)
 		}
 		return func() http.RoundTripper {
 			return &http.Transport{
@@ -396,8 +403,8 @@ func buildTransportFactory(dialer N.Dialer, tlsConfig aTLS.Config, keepAlivePeri
 			}
 			return &http3.Transport{
 				TLSClientConfig: tlsClientConfig,
-				Dial: func(ctx context.Context, addr string, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
-					udpConn, err := dialer.DialContext(ctx, N.NetworkUDP, M.ParseSocksaddr(addr))
+				Dial: func(ctx context.Context, _ string, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
+					udpConn, err := dialer.DialContext(ctx, N.NetworkUDP, serverAddr)
 					if err != nil {
 						return nil, err
 					}
@@ -411,8 +418,8 @@ func buildTransportFactory(dialer N.Dialer, tlsConfig aTLS.Config, keepAlivePeri
 		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 	}
 	return func() http.RoundTripper {
-		dialTLS := func(ctx context.Context, network, addr string, cfg *aTLS.STDConfig) (net.Conn, error) {
-			raw, err := dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
+		dialTLS := func(ctx context.Context, network, _ string, cfg *aTLS.STDConfig) (net.Conn, error) {
+			raw, err := dialer.DialContext(ctx, network, serverAddr)
 			if err != nil {
 				return nil, err
 			}
@@ -605,7 +612,6 @@ func (c *Client) newStreamRequest(ctx context.Context, sessionID string, body io
 // base URL and host.
 func (c *Client) newRequestWithTransport(ctx context.Context, method string, ts *transportSet, sessionID, seqStr string, body io.Reader) (*http.Request, error) {
 	u := ts.requestURL
-	u.Path = c.codec.basePath
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err

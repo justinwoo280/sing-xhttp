@@ -93,3 +93,36 @@ func TestHTTP3AcceptsStandardTLS(t *testing.T) {
 		t.Fatalf("non-h3 custom TLS rejected: %v", err)
 	}
 }
+
+type markedRealityTLS struct{ unsupportedH3TLS }
+
+func (*markedRealityTLS) IsReality() bool { return true }
+
+func TestCustomTLSModeSelection(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		config        aTLS.Config
+		download      bool
+		mode, version string
+	}{
+		{"utls-h2", &unsupportedH3TLS{nextProtos: []string{"h2", "http/1.1"}}, false, ModePacketUp, "2"},
+		{"utls-h1", &unsupportedH3TLS{nextProtos: []string{"http/1.1"}}, false, ModePacketUp, "1.1"},
+		{"reality", &markedRealityTLS{unsupportedH3TLS{nextProtos: []string{"h2"}}}, false, ModeStreamOne, "2"},
+		{"reality-download", &markedRealityTLS{unsupportedH3TLS{nextProtos: []string{"h2"}}}, true, ModeStreamUp, "2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := Options{Mode: ModeAuto}
+			if test.download {
+				opts.DownloadSettings = &DownloadConfig{Path: "/download"}
+			}
+			client, err := NewClient(context.Background(), h3ValidationDialer{}, M.ParseSocksaddrHostPort("127.0.0.1", 443), opts, test.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if client.opts.Mode != test.mode || client.up.httpVersion != test.version {
+				t.Fatalf("mode=%s HTTP=%s, want %s/%s", client.opts.Mode, client.up.httpVersion, test.mode, test.version)
+			}
+		})
+	}
+}
