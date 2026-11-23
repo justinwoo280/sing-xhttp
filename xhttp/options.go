@@ -108,7 +108,7 @@ type Options struct {
 	SessionIDLength *Range `json:"session_id_length,omitempty"`
 
 	// ServerMaxHeaderBytes limits the size of HTTP request headers accepted
-	// by the server. Default 8192 (http.DefaultMaxHeaderBytes).
+	// by the server. Default 8192 for TCP and http.DefaultMaxHeaderBytes for H3.
 	ServerMaxHeaderBytes int32 `json:"server_max_header_bytes,omitempty"`
 
 	// DownloadSettings configures a separate download transport for stream-down

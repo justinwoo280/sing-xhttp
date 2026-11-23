@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Validate checks an Options for internally inconsistent or unsupported
@@ -19,6 +21,19 @@ func (o Options) Validate() error {
 	case "", ModePacketUp, ModeStreamUp, ModeStreamOne, ModeStreamDown, ModeAuto:
 	default:
 		return E.New("xhttp: unsupported mode: ", o.Mode)
+	}
+	if o.Method != "" && (!httpguts.ValidHeaderFieldName(o.Method) || o.Method == http.MethodOptions || o.Method == http.MethodConnect) {
+		return E.New("xhttp: invalid uplink HTTP method: ", o.Method)
+	}
+	for name, values := range o.Headers {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return E.New("xhttp: invalid header name: ", name)
+		}
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return E.New("xhttp: invalid value for header ", name)
+			}
+		}
 	}
 
 	if o.GRPCFraming {
@@ -60,7 +75,7 @@ func (o Options) Validate() error {
 	if sessionPlc != PlacementPath && sessionPlc == seqPlc {
 		sk := defaultKey(o.SessionKey, sessionPlc, "X-Session", "x_session")
 		qk := defaultKey(o.SeqKey, seqPlc, "X-Seq", "x_seq")
-		if sk == qk {
+		if sk == qk || sessionPlc == PlacementHeader && strings.EqualFold(sk, qk) {
 			return E.New("xhttp: session and seq share placement ", sessionPlc, " and key ", sk)
 		}
 	}
@@ -90,6 +105,13 @@ func (o Options) Validate() error {
 
 	if err := validRange("session_id_length", o.SessionIDLength); err != nil {
 		return err
+	}
+	table := o.SessionIDTable
+	if predefined, ok := PredefinedTable[table]; ok {
+		table = predefined
+	}
+	if len(table) > 256 {
+		return E.New("xhttp: session_id_table must contain at most 256 bytes")
 	}
 	if o.ServerMaxHeaderBytes < 0 {
 		return E.New("xhttp: server_max_header_bytes must be >= 0")
@@ -150,7 +172,6 @@ func validGRPCServicePath(path string) bool {
 	return true
 }
 
-// validMetaPlacement reports whether p is a legal placement for session/seq.
 // validMetaPlacement reports whether p is a legal placement for session/seq.
 // Empty means "default" (path) and is accepted.
 func validMetaPlacement(p string) bool {

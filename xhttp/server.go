@@ -166,7 +166,8 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options Options
 		s.quicConfig = &quic.Config{
 			DisablePathMTUDiscovery: true, // safe default for non-Linux/Windows
 		}
-		s.h3Server = &http3.Server{Handler: s}
+		// Zero keeps HTTP/3's existing default rather than applying the TCP default.
+		s.h3Server = &http3.Server{Handler: s, MaxHeaderBytes: int(options.ServerMaxHeaderBytes)}
 	}
 	return s, nil
 }
@@ -293,8 +294,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.writeCORSHeaders(w, r)
 	w.Header().Set("Cache-Control", "no-store")
 	for k, vs := range s.headers {
+		w.Header().Del(k)
 		for _, v := range vs {
-			w.Header().Set(k, v)
+			w.Header().Add(k, v)
 		}
 	}
 	s.codec.applyPaddingToResponseHeader(w)
@@ -352,8 +354,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isUplink := r.Method != http.MethodGet || seqStr != ""
-	if isUplink && sessionID == "" {
-		s.invalid(w, r, http.StatusBadRequest, E.New("upload without sessionId"))
+	if sessionID == "" {
+		s.invalid(w, r, http.StatusBadRequest, E.New("missing sessionId"))
 		return
 	}
 
@@ -452,7 +454,7 @@ func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, sess
 				s.invalid(w, r, http.StatusBadRequest, E.Cause(err, "read body"))
 				return
 			}
-		} else if s.codec.uplinkDataPlacement == PlacementBody || s.codec.uplinkDataPlacement == "" {
+		} else {
 			var buf bytes.Buffer
 			lim := io.LimitReader(r.Body, int64(max)+1)
 			if _, err := io.Copy(&buf, lim); err != nil {
@@ -467,7 +469,11 @@ func (s *Server) handlePacketUpPost(w http.ResponseWriter, r *http.Request, sess
 		}
 	}
 
-	payload := s.codec.decodeUplinkPayload(r, bodyPayload)
+	payload, err := s.codec.decodeUplinkPayload(r, bodyPayload)
+	if err != nil {
+		s.invalid(w, r, http.StatusBadRequest, err)
+		return
+	}
 	if len(payload) > max {
 		s.invalid(w, r, http.StatusRequestEntityTooLarge, E.New("upload too large"))
 		return
@@ -610,12 +616,13 @@ func (s *Server) handleStreamOne(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessionID string) {
-	var sess *httpSession
-	if sessionID != "" {
-		sess = s.upsertSession(sessionID)
-		sess.markConnected()
-		defer s.deleteSession(sessionID)
+	if sessionID == "" {
+		s.invalid(w, r, http.StatusBadRequest, E.New("download without sessionId"))
+		return
 	}
+	sess := s.upsertSession(sessionID)
+	sess.markConnected()
+	defer s.deleteSession(sessionID)
 
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.Header().Set("Cache-Control", "no-store")
@@ -630,10 +637,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 
 	// Build the reader side of the splitConn: either the reorder queue or the
 	// stream-up POST body (if/when it arrives).
-	var reader io.ReadCloser = io.NopCloser(io.Reader(nil))
-	if sess != nil {
-		reader = newLazyStreamReader(sess)
-	}
+	reader := newLazyStreamReader(sess)
 
 	writer := &flushWriter{w: w, flusher: flusher}
 	done := make(chan struct{})
@@ -659,9 +663,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 	go func() {
 		select {
 		case <-ctx.Done():
-			if sess != nil {
-				_ = sess.Close()
-			}
+			_ = sess.Close()
 		case <-finished:
 		}
 	}()
@@ -680,9 +682,7 @@ func (s *Server) handleDownloadGet(w http.ResponseWriter, r *http.Request, sessi
 	// in-flight Write/Flush and rejecting writes from an async upper layer.
 	_ = conn.Close()
 	close(finished)
-	if sess != nil {
-		_ = sess.Close()
-	}
+	_ = sess.Close()
 }
 
 func (s *Server) invalid(w http.ResponseWriter, r *http.Request, code int, err error) {

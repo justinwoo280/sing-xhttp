@@ -410,11 +410,11 @@ func generateTokenishBase62(targetHuffmanBytes int) string {
 }
 
 func randStringFromCharset(n int, charset string) (string, bool) {
-	if n <= 0 || len(charset) == 0 {
+	if n <= 0 || len(charset) == 0 || len(charset) > 256 {
 		return "", false
 	}
 	m := len(charset)
-	limit := byte(256 - (256 % m))
+	limit := 256 - (256 % m)
 	out := make([]byte, n)
 	i := 0
 	buf := make([]byte, 256)
@@ -423,7 +423,7 @@ func randStringFromCharset(n int, charset string) (string, bool) {
 			return "", false
 		}
 		for _, b := range buf {
-			if b >= limit {
+			if int(b) >= limit {
 				continue
 			}
 			out[i] = charset[int(b)%m]
@@ -501,26 +501,32 @@ func (c *codec) writePayloadToCookies(req *http.Request, payload []byte) {
 	}
 }
 
-// decodeUplinkPayload extracts payload from the request. For body placement
-// it returns nil (caller reads body). For auto it tries header + cookie + body.
+// decodeUplinkPayload extracts payload from the request. For auto it combines
+// header + cookie + body, rejecting invalid encodings before advancing seq.
 // The bodyBytes parameter is the already-read body payload (may be nil).
-func (c *codec) decodeUplinkPayload(r *http.Request, bodyPayload []byte) []byte {
+func (c *codec) decodeUplinkPayload(r *http.Request, bodyPayload []byte) ([]byte, error) {
 	switch c.uplinkDataPlacement {
 	case PlacementBody:
-		return bodyPayload
+		return bodyPayload, nil
 	case PlacementHeader:
 		return c.readPayloadFromHeaders(r.Header)
 	case PlacementCookie:
 		return c.readPayloadFromCookies(r)
 	case PlacementAuto:
-		header := c.readPayloadFromHeaders(r.Header)
-		cookie := c.readPayloadFromCookies(r)
-		return concatBytes(header, cookie, bodyPayload)
+		header, err := c.readPayloadFromHeaders(r.Header)
+		if err != nil {
+			return nil, err
+		}
+		cookie, err := c.readPayloadFromCookies(r)
+		if err != nil {
+			return nil, err
+		}
+		return concatBytes(header, cookie, bodyPayload), nil
 	}
-	return bodyPayload
+	return bodyPayload, nil
 }
 
-func (c *codec) readPayloadFromHeaders(h http.Header) []byte {
+func (c *codec) readPayloadFromHeaders(h http.Header) ([]byte, error) {
 	key := c.uplinkDataKey
 	var chunks []string
 	for i := 0; ; i++ {
@@ -531,16 +537,16 @@ func (c *codec) readPayloadFromHeaders(h http.Header) []byte {
 		chunks = append(chunks, chunk)
 	}
 	if len(chunks) == 0 {
-		return nil
+		return nil, nil
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.Join(chunks, ""))
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("invalid uplink header encoding: %w", err)
 	}
-	return decoded
+	return decoded, nil
 }
 
-func (c *codec) readPayloadFromCookies(r *http.Request) []byte {
+func (c *codec) readPayloadFromCookies(r *http.Request) ([]byte, error) {
 	key := c.uplinkDataKey
 	var chunks []string
 	for i := 0; ; i++ {
@@ -551,13 +557,13 @@ func (c *codec) readPayloadFromCookies(r *http.Request) []byte {
 		chunks = append(chunks, cookie.Value)
 	}
 	if len(chunks) == 0 {
-		return nil
+		return nil, nil
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.Join(chunks, ""))
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("invalid uplink cookie encoding: %w", err)
 	}
-	return decoded
+	return decoded, nil
 }
 
 func concatBytes(parts ...[]byte) []byte {
