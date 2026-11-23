@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,8 +13,8 @@ import (
 )
 
 // H1Conn wraps a raw net.Conn for HTTP/1.1 request/response cycling.
-// It tracks unread responses so that a pooled connection can drain stale
-// responses before reuse, and buffers the reader side for http.ReadResponse.
+// It buffers the reader side for http.ReadResponse. The pool returns a socket
+// to its idle list only after its response has been completely consumed.
 //
 // This mirrors Xray's splithttp/h1_conn.go: Go's net/http client buffers
 // chunked request bodies and has buggy KeepAlive behavior with custom dial
@@ -49,20 +50,42 @@ func (c *H1Conn) Close() error {
 
 // h1ConnPool manages a pool of H1Conn for HTTP/1.1 uploads.
 type h1ConnPool struct {
-	pool sync.Pool
-	dial func(context.Context) (net.Conn, error)
+	mu     sync.Mutex
+	idle   []*H1Conn
+	conns  map[*H1Conn]struct{}
+	closed bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	dial   func(context.Context) (net.Conn, error)
 }
 
 func newH1ConnPool(dial func(context.Context) (net.Conn, error)) *h1ConnPool {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &h1ConnPool{
-		dial: dial,
-		pool: sync.Pool{},
+		dial:   dial,
+		conns:  make(map[*H1Conn]struct{}),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 }
 
 // sendH1Request serializes req, writes it over a pooled or fresh H1Conn,
 // reads the response, and returns the connection to the pool.
 func (p *h1ConnPool) sendH1Request(ctx context.Context, req *http.Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	poolCtx, closed := p.ctx, p.closed
+	p.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	callerCtx := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	stopPool := context.AfterFunc(poolCtx, cancel)
+	defer stopPool()
+	defer cancel()
 	buf := &bytes.Buffer{}
 	buf.Grow(512 + int(req.ContentLength))
 	if err := req.Write(buf); err != nil {
@@ -76,67 +99,135 @@ func (p *h1ConnPool) sendH1Request(ctx context.Context, req *http.Request) error
 			return err
 		}
 
-		// Drain stale responses on reused connections.
-		if !isNew && hc.UnreadedResponsesCount > 0 {
-			resp, err := http.ReadResponse(hc.RespBufReader, req)
-			if err != nil {
-				hc.Close()
-				if isNew {
-					return fmt.Errorf("error while reading stale response: %w", err)
-				}
-				continue
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				hc.Close()
-				return fmt.Errorf("got non-200 stale response: %d", resp.StatusCode)
-			}
-			hc.UnreadedResponsesCount--
+		// Raw socket I/O does not observe Request.Context. Interrupt both a
+		// blocked write and a pending response, and join the callback before
+		// making this socket available to another request.
+		cancelled := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = hc.Close()
+			close(cancelled)
+		})
+		reusable, err := hc.exchange(req, reqBytes)
+		if !stop() {
+			<-cancelled
 		}
-
-		_, err = hc.Write(reqBytes)
-		if err == nil {
-			hc.UnreadedResponsesCount++
-			resp, err := http.ReadResponse(hc.RespBufReader, req)
-			if err != nil {
-				hc.Close()
-				if isNew {
-					return err
-				}
-				continue
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				hc.Close()
-				return fmt.Errorf("got non-200 response: %d", resp.StatusCode)
-			}
-			hc.UnreadedResponsesCount--
-			p.pool.Put(hc)
-			return nil
+		if callerCtx.Err() != nil {
+			err = callerCtx.Err()
+		} else if poolCtx.Err() != nil {
+			err = net.ErrClosed
 		}
-
-		hc.Close()
-		if isNew {
+		p.put(hc, reusable && err == nil)
+		var statusErr *h1StatusError
+		if err == nil || isNew || ctx.Err() != nil || poolCtx.Err() != nil || errors.As(err, &statusErr) {
 			return err
 		}
+		// A server may have closed an idle keep-alive socket. Retry the same
+		// sequence on a new connection; the peer discards duplicate sequences.
 	}
 }
 
-func (p *h1ConnPool) get(ctx context.Context) (*H1Conn, bool, error) {
-	if v := p.pool.Get(); v != nil {
-		return v.(*H1Conn), false, nil
+type h1StatusError struct{ code int }
+
+func (e *h1StatusError) Error() string { return fmt.Sprintf("got non-200 response: %d", e.code) }
+
+func (c *H1Conn) exchange(req *http.Request, data []byte) (bool, error) {
+	if err := writeAll(c, data); err != nil {
+		return false, err
 	}
+	c.UnreadedResponsesCount++
+	resp, err := http.ReadResponse(c.RespBufReader, req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = c.Close()
+		return false, &h1StatusError{resp.StatusCode}
+	}
+	if _, err = io.Copy(io.Discard, resp.Body); err != nil {
+		return false, err
+	}
+	c.UnreadedResponsesCount--
+	return !resp.Close, nil
+}
+
+func (p *h1ConnPool) get(ctx context.Context) (*H1Conn, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, false, net.ErrClosed
+	}
+	if n := len(p.idle); n > 0 {
+		conn := p.idle[n-1]
+		p.idle[n-1] = nil
+		p.idle = p.idle[:n-1]
+		p.mu.Unlock()
+		return conn, false, nil
+	}
+	p.mu.Unlock()
+
+	// sendH1Request's context also observes pool shutdown/reset, including
+	// dials that have not returned a socket yet.
 	conn, err := p.dial(ctx)
 	if err != nil {
 		return nil, true, err
 	}
-	return NewH1Conn(conn), true, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || ctx.Err() != nil {
+		_ = conn.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		return nil, true, net.ErrClosed
+	}
+	hc := NewH1Conn(conn)
+	p.conns[hc] = struct{}{}
+	return hc, true, nil
+}
+
+func (p *h1ConnPool) put(conn *H1Conn, reusable bool) {
+	p.mu.Lock()
+	// Reset can run after the request's cancellation check but before put.
+	// An old lease must never enter the new generation's idle list.
+	_, tracked := p.conns[conn]
+	if !p.closed && tracked && reusable {
+		p.idle = append(p.idle, conn)
+		p.mu.Unlock()
+		return
+	}
+	delete(p.conns, conn)
+	p.mu.Unlock()
+	_ = conn.Close()
 }
 
 func (p *h1ConnPool) close() {
-	// sync.Pool doesn't expose its contents, so we can't close them.
-	// Connections will be GC'd eventually. For a clean shutdown, callers
-	// should ensure no more requests are in flight.
+	p.resetOrClose(true)
+}
+
+func (p *h1ConnPool) reset() {
+	p.resetOrClose(false)
+}
+
+func (p *h1ConnPool) resetOrClose(closePool bool) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = closePool
+	p.cancel()
+	if !closePool {
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+	}
+	conns := p.conns
+	p.conns = make(map[*H1Conn]struct{})
+	p.idle = nil
+	p.mu.Unlock()
+	for conn := range conns {
+		_ = conn.Close()
+	}
 }

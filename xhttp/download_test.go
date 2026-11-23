@@ -161,3 +161,43 @@ func TestSeparateDownloadRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseCancelsPendingDownload(t *testing.T) {
+	for _, mode := range []string{ModePacketUp, ModeStreamDown, ModeStreamUp} {
+		t.Run(mode, func(t *testing.T) {
+			started, ended := make(chan struct{}), make(chan struct{})
+			address, tlsConfig := newHTTPTestEndpoint(t, "h2", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					close(started)
+					<-r.Context().Done()
+					close(ended)
+				} else {
+					<-r.Context().Done()
+				}
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			client, err := NewClient(ctx, N.SystemDialer, address, Options{Mode: mode}, tlsConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			conn, err := client.DialContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("no GET")
+			}
+			_ = conn.Close()
+			select {
+			case <-ended:
+			case <-time.After(time.Second):
+				t.Fatal("Close did not cancel GET before response headers")
+			}
+		})
+	}
+}

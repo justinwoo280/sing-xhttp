@@ -53,6 +53,7 @@ type Client struct {
 	method  string
 	headers http.Header
 	opts    Options
+	closed  atomic.Bool
 
 	// derived defaults
 	codec           *codec
@@ -357,11 +358,39 @@ func validateHTTP3TLS(tlsConfig aTLS.Config) error {
 }
 
 func (c *Client) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	if c.up != nil && c.up.h1Pool != nil {
+		c.up.h1Pool.close()
+	}
+	if c.down != nil && c.down.h1Pool != nil && (c.up == nil || c.down.h1Pool != c.up.h1Pool) {
+		c.down.h1Pool.close()
+	}
 	if c.up != nil && c.up.xmux != nil {
 		c.up.xmux.Close()
 	}
 	// Only close the download pool when it is a distinct manager.
 	if c.down != nil && c.down.xmux != nil && (c.up == nil || c.down.xmux != c.up.xmux) {
+		c.down.xmux.Close()
+	}
+	return nil
+}
+
+// Reset discards connections after a network change while keeping the client
+// usable. Close is terminal; sing-box uses Reset when a transport provides it.
+func (c *Client) Reset() error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	if c.up.h1Pool != nil {
+		c.up.h1Pool.reset()
+	}
+	if c.down.h1Pool != nil && c.down.h1Pool != c.up.h1Pool {
+		c.down.h1Pool.reset()
+	}
+	c.up.xmux.Close()
+	if c.down.xmux != c.up.xmux {
 		c.down.xmux.Close()
 	}
 	return nil
@@ -521,6 +550,12 @@ func newChromeLikeH2Transport(dialTLS h2DialFunc, keepAlivePeriod time.Duration)
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	if c.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	mode := c.opts.Mode
 	if mode == "" || mode == ModeAuto {
 		mode = ModePacketUp
@@ -564,9 +599,9 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 // download connection is a distinct pooled client, on the download connection
 // too.
 func (c *Client) releaseUsage(xc, xc2 *xmuxClient) {
-	xc.openUsage.Add(-1)
+	xc.release()
 	if xc2 != nil && xc2 != xc {
-		xc2.openUsage.Add(-1)
+		xc2.release()
 	}
 }
 
@@ -840,46 +875,18 @@ func (c *Client) dialStreamOne(ctx context.Context, sessionID string, xc, xc2 *x
 // transport. When a separate download transport is configured, the GET rides
 // its own dialer/TLS/xmux pool while the POSTs stay on the upload pool.
 func (c *Client) dialStreamDown(ctx context.Context, sessionID string, xc, xc2 *xmuxClient) (net.Conn, error) {
-	downBody, remote, local, err := c.openDownload(ctx, sessionID, xc2)
-	if err != nil {
-		c.releaseUsage(xc, xc2)
-		return nil, err
-	}
-
-	maxEach := int(rangeRand(c.maxEachPost))
-	if maxEach < 1 {
-		maxEach = 1
-	}
-	acc := newBatchAccumulator(maxEach)
-
-	uctx, cancel := context.WithCancel(ctx)
-	closeOnce := atomic.Bool{}
-	closeAll := func() error {
-		if closeOnce.Swap(true) {
-			return nil
-		}
-		cancel()
-		c.releaseUsage(xc, xc2)
-		_ = acc.Close()
-		return downBody.Close()
-	}
-
-	go c.runPacketUploader(uctx, sessionID, acc, xc, closeAll)
-
-	return &splitConn{
-		reader:  downBody,
-		writer:  acc,
-		local:   local,
-		remote:  remote,
-		onClose: closeAll,
-	}, nil
+	return c.dialPacketUp(ctx, sessionID, xc, xc2)
 }
 
 // --- packet-up ---
 
 func (c *Client) dialPacketUp(ctx context.Context, sessionID string, xc, xc2 *xmuxClient) (net.Conn, error) {
+	// Both directions must observe this session's cancellation, including a
+	// GET whose response headers are still buffered by an intermediary.
+	ctx, cancel := context.WithCancel(ctx)
 	downBody, remote, local, err := c.openDownload(ctx, sessionID, xc2)
 	if err != nil {
+		cancel()
 		c.releaseUsage(xc, xc2)
 		return nil, err
 	}
@@ -892,19 +899,20 @@ func (c *Client) dialPacketUp(ctx context.Context, sessionID string, xc, xc2 *xm
 	// batchAccumulator batches small writes into larger POST chunks.
 	acc := newBatchAccumulator(maxEach)
 
-	uctx, cancel := context.WithCancel(ctx)
+	usage := &packetXmuxUsage{up: xc, down: xc2}
 	closeOnce := atomic.Bool{}
 	closeAll := func() error {
 		if closeOnce.Swap(true) {
 			return nil
 		}
 		cancel()
-		c.releaseUsage(xc, xc2)
 		_ = acc.Close()
-		return downBody.Close()
+		err := downBody.Close()
+		usage.close()
+		return err
 	}
 
-	go c.runPacketUploader(uctx, sessionID, acc, xc, closeAll)
+	go c.runPacketUploader(ctx, sessionID, acc, usage, closeAll)
 
 	return &splitConn{
 		reader:  downBody,
@@ -933,7 +941,7 @@ func (c *Client) runPacketUploader(
 	ctx context.Context,
 	sessionID string,
 	acc *batchAccumulator,
-	xc *xmuxClient,
+	usage *packetXmuxUsage,
 	closeAll func() error,
 ) {
 	var (
@@ -943,9 +951,10 @@ func (c *Client) runPacketUploader(
 		failed    atomic.Bool
 	)
 	defer wg.Wait()
+	xc := usage.upload()
 
 	for {
-		if failed.Load() {
+		if xc == nil || failed.Load() || ctx.Err() != nil {
 			return
 		}
 
@@ -953,7 +962,7 @@ func (c *Client) runPacketUploader(
 		if err != nil || len(chunk) == 0 {
 			return
 		}
-		if failed.Load() {
+		if failed.Load() || ctx.Err() != nil {
 			return
 		}
 
@@ -977,12 +986,13 @@ func (c *Client) runPacketUploader(
 		lastWrite = time.Now()
 
 		// Rotate the bound connection when it hits its lifetime caps.
-		if xc.leftRequests.Add(-1) <= 0 ||
+		if xc.leftRequests.Add(-1) < 0 ||
 			(!xc.unreusableAt.IsZero() && lastWrite.After(xc.unreusableAt)) {
-			newXc := c.up.xmux.Pick()
-			newXc.openUsage.Add(1)
-			xc.openUsage.Add(-1)
-			xc = newXc
+			xc = usage.rotate(c.up.xmux)
+			if xc == nil {
+				return
+			}
+			xc.leftRequests.Add(-1)
 		}
 
 		// wroteRequest is closed once the request body is on the socket. The
@@ -1022,6 +1032,13 @@ func (c *Client) runPacketUploader(
 // socket (H2/H3), letting the uploader loop dispatch the next POST without
 // waiting for the response. The response is awaited and discarded here.
 func (c *Client) sendOnePost(ctx context.Context, sessionID, seqStr string, payload []byte, xc *xmuxClient, onWrote func()) error {
+	// A rotated transport may retire while its last POST is still in flight.
+	// Close its now-idle connections after the response has been consumed.
+	defer func() {
+		if xc.conn.IsClosed() {
+			xc.conn.closeIdle()
+		}
+	}()
 	req, err := c.newRequest(ctx, c.method, sessionID, seqStr, nil)
 	if err != nil {
 		return err

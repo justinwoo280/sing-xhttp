@@ -28,6 +28,10 @@ func (x *xmuxConn) Close() {
 	if x.closed.Swap(true) {
 		return
 	}
+	x.closeIdle()
+}
+
+func (x *xmuxConn) closeIdle() {
 	if ci, ok := x.transport.(interface{ CloseIdleConnections() }); ok {
 		ci.CloseIdleConnections()
 	}
@@ -41,6 +45,60 @@ type xmuxClient struct {
 	leftUsage    int32        // remaining Pick() returns; -1 = unlimited (protected by manager mu)
 	leftRequests atomic.Int32 // remaining sessions before retirement; MaxInt32 = unlimited
 	unreusableAt time.Time    // zero = never expire
+}
+
+func (x *xmuxClient) release() {
+	if x.openUsage.Add(-1) == 0 && x.conn.IsClosed() {
+		x.conn.closeIdle()
+	}
+}
+
+// packetXmuxUsage owns one session reference to each distinct transport it is
+// using. The download stays on its original connection when the upload rotates.
+// Close can race with rotation, so the handoff and final release share a lock.
+type packetXmuxUsage struct {
+	mu       sync.Mutex
+	up, down *xmuxClient
+	closed   bool
+}
+
+func (u *packetXmuxUsage) upload() *xmuxClient {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return nil
+	}
+	return u.up
+}
+
+func (u *packetXmuxUsage) rotate(manager *xmuxManager) *xmuxClient {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return nil
+	}
+	next := manager.Pick()
+	if next != u.up && next != u.down {
+		next.openUsage.Add(1)
+	}
+	if u.up != next && u.up != u.down {
+		u.up.release()
+	}
+	u.up = next
+	return next
+}
+
+func (u *packetXmuxUsage) close() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return
+	}
+	u.closed = true
+	u.up.release()
+	if u.down != u.up {
+		u.down.release()
+	}
 }
 
 // xmuxManager picks an xmuxClient per session, creating new connections up

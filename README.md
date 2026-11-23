@@ -6,11 +6,11 @@ Scope of this port (intentional subset of the upstream):
 
 | Mode | Status | HTTP version |
 |---|---|---|
-| `packet-up` | implemented | H1.1 (plaintext, raw-socket pool), H2, and H3 |
+| `packet-up` | implemented | H1.1 (plaintext or TLS, raw-socket pool), H2, and H3 |
 | `stream-up` | implemented | H2 and H3 (TLS) |
 | `stream-one` | implemented | H2 and H3 (TLS) (REALITY-style single bidirectional stream) |
 | `stream-down` | implemented | H1.1 / H2 / H3 (separate download path/host) |
-| `auto` | implemented | defaults to packet-up, or stream-one if REALITY; H2/H3 with TLS |
+| `auto` | implemented | defaults to packet-up, or stream-one if REALITY; H1.1/H2/H3 with TLS |
 | HTTP/3 | implemented | QUIC transport (client + server), standard TLS only |
 
 HTTP/3 is selected by putting `h3` first in the TLS ALPN list, and requires a
@@ -20,6 +20,12 @@ caller-supplied ClientHello, so uTLS cannot shape a QUIC handshake — and
 REALITY, which is built on uTLS, only speaks HTTP/1.1 or HTTP/2. Asking for
 `h3` together with either is rejected at client construction rather than
 silently falling back to HTTP/2 over TCP.
+
+For HTTP/1.1 over TLS, select `http/1.1` in ALPN. Both the download GET and
+pooled upload POSTs complete the configured TLS handshake before sending HTTP
+data, including on non-default ports. Certificate verification, SNI and
+handshake cancellation use the supplied TLS configuration. Without TLS,
+HTTP/1.1 remains plaintext.
 
 Why stream-up isn't supported on plaintext H1.1: Go's `net/http` client
 buffers chunked request bodies internally, breaking the "never-FIN POST"
@@ -133,7 +139,14 @@ library, your sing-box fork should:
    option struct.
 
 A worked example lives in the author's sing-box fork at
-`transport/v2ray/xhttp.go`. The bridge is roughly 80 lines.
+`transport/v2rayxhttp/bridge.go`.
+
+REALITY TLS configurations must implement the optional `IsReality() bool`
+capability (and return true). Wrappers such as kTLS must forward it. A failure
+to export `STDConfig()` is not a REALITY signal: ordinary uTLS also rejects
+that operation. Without the marker, `auto` selects `packet-up`; marked REALITY
+selects `stream-one`, or `stream-up` with separate download settings. Ordinary
+uTLS honors HTTP/1.1 or HTTP/2 ALPN and remains unsupported over HTTP/3.
 
 Because the `xhttp.ServerTransport` / `xhttp.ClientTransport` /
 `xhttp.ServerHandler` interfaces are structurally identical to
@@ -220,6 +233,16 @@ chunks in headers / cookies, matching Xray's `uplinkDataPlacement`:
   }
 }
 ```
+
+`DownloadSettings` changes the download request's Host, path and query while
+keeping the configured network destination. Use `NewClientWithDownload` for a
+separate dialer, destination and TLS configuration. The HTTP Host never replaces
+that destination or its port. Upload and download still share the other wire
+options (headers, metadata placement, padding and XMUX configuration).
+
+`Client.Close` releases pooled HTTP/1 uploads, including in-flight I/O, and is
+terminal. `Client.Reset` discards pooled connections for a network change and
+keeps the client available for new sessions.
 
 Note that the `tokenish` method generates base62 strings whose HPACK
 Huffman-encoded byte length targets `x_padding_bytes` (i.e. the *wire*
@@ -412,11 +435,11 @@ non-path placement and key, unknown padding method, and malformed ranges
 (negative bounds or `To < From`). Empty fields are treated as "use default"
 and accepted.
 
-## TODO
+## Integration coverage
 
-- [ ] REALITY integration tests — the library detects REALITY via `Config()`
-      error and auto-resolves to `stream-one`, but needs end-to-end testing
-      with sing-box's REALITY implementation
-- [ ] Fully separate download transport (different TLS/dialer for stream-down)
-      — currently only path/host can differ; the dialer/TLS is shared. A
-      `NewClientWithDownload` constructor could add this if needed
+Independent loopback HTTP/1, HTTP/2 and HTTP/3 routes check separate upload and
+download paths, queries, authorities and dial destinations. Additional regression
+tests cover cancellation before response headers, HTTP/1 pool shutdown/reset,
+XMUX upload rotation, all predefined session ID character tables, missing session
+IDs, unknown-length uploads and invalid header/cookie encodings. The sing-box
+consumer tests exercise its real uTLS and authenticated REALITY configurations.
