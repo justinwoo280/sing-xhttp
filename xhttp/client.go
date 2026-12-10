@@ -464,6 +464,11 @@ func newChromeLikeH2Transport(dialTLS h2DialFunc, keepAlivePeriod time.Duration)
 		HTTP2: &http.HTTP2Config{
 			// -> SETTINGS 0x4 INITIAL_WINDOW_SIZE
 			MaxReceiveBufferPerStream: 6 * 1024 * 1024,
+			// -> SETTINGS 0x5 MAX_FRAME_SIZE. Go 1.27's net/http-backed
+			// HTTP/2 transport defaults this to 1 MiB when left at zero,
+			// while Chromium relies on the RFC default of 16384 and the
+			// chromeH2Conn adapter validates that exact initial setting.
+			MaxReadFrameSize: 16384,
 			// -> initial WINDOW_UPDATE on stream 0. Go writes this value
 			// verbatim and seeds the connection inflow with value+65535,
 			// landing on the same 15 MiB session window Chrome uses.
